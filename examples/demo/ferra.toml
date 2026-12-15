@@ -5,7 +5,7 @@ edition = "1"
 
 [dependencies]
 orm = { path = "../.." }
-pg = { path = "../../../../ferra-lang/packages/pg" }
+pg = { git = "https://github.com/ferra-lang/pg.git", branch = "main" }
 
 [[bin]]
 name = "orm-demo"
