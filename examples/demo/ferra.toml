@@ -1,0 +1,12 @@
+[package]
+name = "orm-demo"
+version = "0.1.0"
+edition = "1"
+
+[dependencies]
+orm = { path = "../.." }
+pg = { path = "../../../../ferra-lang/packages/pg" }
+
+[[bin]]
+name = "orm-demo"
+path = "src/main.fer"

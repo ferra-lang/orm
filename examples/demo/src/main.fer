@@ -1,0 +1,288 @@
+// orm-demo — table mapping, query builder, row mapping and
+// migrations over the pure-Ferra `pg` client.
+//
+//   orm-demo
+//       Offline: print the exact SQL the builder generates
+//       for a small users table. No server needed.
+//   orm-demo <host> <port> <user> <password> <database>
+//       Live: connect, run migrations up, insert two users,
+//       select/map/count/update/delete, then roll the
+//       migrations back down. Works against a real
+//       PostgreSQL and against the mock fixture in
+//       ../../tests/mock_pg.py (see ../../README.md for the
+//       verification status).
+
+struct User {
+    id: i64,
+    name: String,
+    age: i64,
+    active: bool,
+}
+
+fn empty_user() -> User {
+    return User {
+        id: 0i64,
+        name: String::from(""),
+        age: 0i64,
+        active: false,
+    };
+}
+
+// Struct mapping: fill a User from one result row, reading
+// cells by column name. (A struct cannot be a Result
+// payload in Ferra, so the user is an out-parameter.)
+fn user_from_row(
+    result: &pg::ResultSet,
+    row: i32,
+    user: &mut User,
+) -> Result<(), String> {
+    user.id = orm::row_int(&*result, row, "id")?;
+    user.name = orm::row_text(&*result, row, "name")?;
+    user.age = orm::row_int_or(&*result, row, "age", 0i64)?;
+    user.active = orm::row_bool(&*result, row, "active")?;
+    return Ok(());
+}
+
+fn users_table() -> orm::Table {
+    let mut table = orm::new_table("users");
+    let _ = orm::table_add_column(
+        &mut table,
+        "id",
+        "bigint generated always as identity",
+    );
+    let _ = orm::table_set_pk(&mut table, "id");
+    let _ = orm::table_add_column(&mut table, "name", "text");
+    let _ = orm::table_column_not_null(&mut table, "name");
+    let _ = orm::table_add_column(&mut table, "age", "bigint");
+    let _ = orm::table_add_column(&mut table, "active", "boolean");
+    let _ = orm::table_column_not_null(&mut table, "active");
+    let _ = orm::table_column_default(&mut table, "active", "true");
+    return table;
+}
+
+fn demo_migrations() -> orm::Migrations {
+    let mut migrations = orm::new_migrations();
+    // Migration 1 creates the table from the mapping itself,
+    // so the DDL and the struct cannot drift apart.
+    let create_sql = match orm::create_table_sql(&users_table()) {
+        Ok(sql) => sql,
+        Err(e) => panic!("create_table_sql failed: {}", e),
+    };
+    let _ = orm::add_migration(
+        &mut migrations,
+        1i64,
+        "create_users",
+        &create_sql,
+        "drop table if exists \"users\"",
+    );
+    let _ = orm::add_migration(
+        &mut migrations,
+        2i64,
+        "index_users_name",
+        "create index if not exists \"users_name_idx\" on \"users\" (\"name\")",
+        "drop index if exists \"users_name_idx\"",
+    );
+    return migrations;
+}
+
+fn print_sql(label: &str, sql: Result<String, String>) {
+    match sql {
+        Ok(text) => println!("{}: {}", label, text),
+        Err(e) => println!("{}: error: {}", label, e),
+    }
+}
+
+fn offline_demo() {
+    let table = users_table();
+    print_sql("create table", orm::create_table_sql(&table));
+
+    let mut query = orm::select_from("users");
+    let _ = orm::select_column(&mut query, "id");
+    let _ = orm::select_column(&mut query, "name");
+    let _ = orm::select_column(&mut query, "age");
+    let _ = orm::select_column(&mut query, "active");
+    let _ = orm::select_where_int(&mut query, "age", ">=", 18i64);
+    let _ = orm::select_order_by(&mut query, "id", false);
+    let _ = orm::select_limit(&mut query, 10i64);
+    print_sql("select", orm::select_sql(&query));
+    println!(
+        "select params: $1={} $2={}",
+        query.params.texts[0],
+        query.params.texts[1],
+    );
+
+    let mut insert = orm::insert_into("users");
+    let _ = orm::insert_text(&mut insert, "name", "alice");
+    let _ = orm::insert_int(&mut insert, "age", 30i64);
+    let _ = orm::insert_returning(&mut insert, "id");
+    print_sql("insert", orm::insert_sql(&insert));
+
+    let mut update = orm::update_table("users");
+    let _ = orm::update_set_text(&mut update, "name", "alice2");
+    let _ = orm::update_where_eq_int(&mut update, "id", 7i64);
+    print_sql("update", orm::update_sql(&update));
+
+    let mut delete = orm::delete_from("users");
+    let _ = orm::delete_where_eq_text(&mut delete, "name", "bob");
+    print_sql("delete", orm::delete_sql(&delete));
+
+    println!("version table: {}", orm::ensure_version_table_sql());
+    println!("usage: orm-demo <host> <port> <user> <password> <database>");
+}
+
+fn fail(step: &str, message: String) -> i32 {
+    eprintln!("{} failed: {}", step, message);
+    return 1;
+}
+
+fn live_demo(args: Vec<String>) -> i32 {
+    let host = args[1].clone();
+    let port = match pg::parse_int(&args[2].clone()) {
+        Ok(v) => v as i32,
+        Err(_) => {
+            eprintln!("bad port: {}", args[2]);
+            return 2;
+        },
+    };
+    let mut cfg = pg::new_config(
+        &host,
+        port,
+        &args[3].clone(),
+        &args[4].clone(),
+        &args[5].clone(),
+    );
+    cfg.timeout_ms = 10000;
+    let addrs = match pg::resolve_addresses(&cfg) {
+        Ok(a) => a,
+        Err(e) => return fail("resolve", e),
+    };
+    let stream = match std::net::TcpStream::connect(&addrs[0].clone()) {
+        Ok(s) => s,
+        Err(e) => return fail("connect", e),
+    };
+    let mut client = pg::new_client(stream);
+    let mut err = pg::empty_error();
+    match pg::startup(&mut client, &cfg, &mut err) {
+        Ok(()) => {},
+        Err(e) => return fail("startup", e),
+    }
+    println!(
+        "connected: server_version={}",
+        pg::server_param(&client, "server_version"),
+    );
+
+    let migrations = demo_migrations();
+    match orm::migrate_up(&mut client, &migrations, &mut err) {
+        Ok(applied) => println!("migrate up: {} applied", applied),
+        Err(e) => return fail("migrate up", e),
+    }
+    match orm::migrate_up(&mut client, &migrations, &mut err) {
+        Ok(applied) => println!("migrate up again: {} applied", applied),
+        Err(e) => return fail("migrate up again", e),
+    }
+
+    let alice_id = match insert_user(&mut client, &mut err, "alice", 30i64) {
+        Ok(id) => id,
+        Err(e) => return fail("insert alice", e),
+    };
+    println!("inserted alice id={}", alice_id);
+    let bob_id = match insert_user(&mut client, &mut err, "bob", 25i64) {
+        Ok(id) => id,
+        Err(e) => return fail("insert bob", e),
+    };
+    println!("inserted bob id={}", bob_id);
+
+    // Select adults, map each row onto the User struct.
+    let table = users_table();
+    let mut query = orm::select_from("users");
+    let _ = orm::select_column(&mut query, "id");
+    let _ = orm::select_column(&mut query, "name");
+    let _ = orm::select_column(&mut query, "age");
+    let _ = orm::select_column(&mut query, "active");
+    let _ = orm::select_where_int(&mut query, "age", ">=", 18i64);
+    let _ = orm::select_order_by(&mut query, "id", false);
+    let mut result = pg::empty_result();
+    match orm::exec_select(&mut client, &query, &mut result, &mut err) {
+        Ok(()) => {},
+        Err(e) => return fail("select", e),
+    }
+    match orm::check_table_columns(&table, &result) {
+        Ok(()) => {},
+        Err(e) => return fail("check columns", e),
+    }
+    let mut row = 0;
+    while row < pg::result_rows(&result) {
+        let mut user = empty_user();
+        let mapped = user_from_row(&result, row, &mut user);
+        match mapped {
+            Ok(()) => {},
+            Err(e) => return fail("map row", e),
+        }
+        println!(
+            "user id={} name={} age={} active={}",
+            user.id,
+            user.name,
+            user.age,
+            user.active,
+        );
+        row += 1;
+    }
+
+    let mut count_query = orm::select_count_from("users");
+    let _ = orm::select_where_bool(&mut count_query, "active", "=", true);
+    match orm::exec_count(&mut client, &count_query, &mut err) {
+        Ok(count) => println!("active users: {}", count),
+        Err(e) => return fail("count", e),
+    }
+
+    let mut update = orm::update_table("users");
+    let _ = orm::update_set_text(&mut update, "name", "alice2");
+    let _ = orm::update_where_eq_int(&mut update, "id", alice_id);
+    match orm::exec_update(&mut client, &update, &mut result, &mut err) {
+        Ok(affected) => println!("updated rows: {}", affected),
+        Err(e) => return fail("update", e),
+    }
+
+    let mut delete = orm::delete_from("users");
+    let _ = orm::delete_where_eq_int(&mut delete, "id", bob_id);
+    match orm::exec_delete(&mut client, &delete, &mut result, &mut err) {
+        Ok(affected) => println!("deleted rows: {}", affected),
+        Err(e) => return fail("delete", e),
+    }
+
+    match orm::migrate_down(&mut client, &migrations, 1i64, &mut err) {
+        Ok(rolled) => println!("migrate down to 1: {} rolled back", rolled),
+        Err(e) => return fail("migrate down to 1", e),
+    }
+    match orm::migrate_down(&mut client, &migrations, 0i64, &mut err) {
+        Ok(rolled) => println!("migrate down to 0: {} rolled back", rolled),
+        Err(e) => return fail("migrate down to 0", e),
+    }
+
+    pg::close(&mut client);
+    println!("done");
+    return 0;
+}
+
+fn insert_user(
+    client: &mut pg::Client,
+    err: &mut pg::PgError,
+    name: &str,
+    age: i64,
+) -> Result<i64, String> {
+    let mut insert = orm::insert_into("users");
+    orm::insert_text(&mut insert, "name", name)?;
+    orm::insert_int(&mut insert, "age", age)?;
+    orm::insert_bool(&mut insert, "active", true)?;
+    orm::insert_returning(&mut insert, "id")?;
+    return orm::exec_insert_id(&mut *client, &insert, &mut *err);
+}
+
+fn main() -> i32 {
+    let args = std::env::args();
+    if args.len() < 6 {
+        offline_demo();
+        return 0;
+    }
+    return live_demo(args);
+}

@@ -1,0 +1,2366 @@
+// orm — a small object-relational mapper for Ferra over the
+// pure-Ferra `pg` PostgreSQL client.
+//
+// What it provides:
+//   * table mapping: a `Table` describes a PostgreSQL table
+//     (name, columns, SQL types, primary key, NOT NULL,
+//     defaults) and renders `create table` / `drop table` DDL;
+//   * a query builder for select / insert / update / delete
+//     with where / order by / limit / offset, where every
+//     value travels as a bound `$n` parameter through
+//     `pg::query_params` — values are never interpolated
+//     into the SQL text, so there is no string-built SQL
+//     injection surface;
+//   * row mapping helpers that read a `pg::ResultSet` row by
+//     column name, so a user struct is filled with a short
+//     hand-written `from_row` function (Ferra has no derive
+//     macros);
+//   * migrations: an ordered set of up/down SQL scripts, a
+//     `ferra_migrations` version table, pure up/down
+//     planners, and executors that run each migration in its
+//     own transaction.
+//
+// Identifiers (table and column names) cannot be bound
+// parameters in PostgreSQL, so they are validated instead:
+// an identifier must match [A-Za-z_][A-Za-z0-9_]* and be at
+// most 63 bytes, and is always emitted double-quoted. Any
+// other identifier is an error before SQL is generated.
+// There is deliberately no raw-SQL fragment API in the
+// builder; the escape hatch is calling `pg::query_params`
+// directly with your own SQL and bound parameters.
+//
+// Language-shape notes (same constraints as `pg`): structs
+// cannot be `Result` payloads and `Vec<struct>` is
+// unsupported, so builders are mutated through `&mut`
+// free functions, result sets travel as out-parameters, and
+// column/migration lists are parallel `Vec` columns.
+//
+// Verification: SQL generation is unit-tested with exact
+// expected SQL strings (`ferra test`), and the executor
+// paths are exercised over real TCP against a mock
+// PostgreSQL server fixture (`tests/mock_pg.py`). Like
+// `pg`, this package has NOT been verified against a live
+// PostgreSQL server; see README.md.
+
+const MAX_IDENT: i32 = 63;
+
+// ---------- identifier / fragment validation ----------
+
+// A table or column name the builder will emit: ASCII
+// letter or underscore, then letters/digits/underscores,
+// 1..=63 bytes (PostgreSQL truncates identifiers at 63).
+pub fn valid_ident(name: &str) -> bool {
+    if name.is_empty() || name.len() > MAX_IDENT {
+        return false;
+    }
+    let first = name[0];
+    if !is_alpha_us(first) {
+        return false;
+    }
+    let mut i = 1;
+    while i < name.len() {
+        let c = name[i];
+        if !is_alpha_us(c) && (c < '0' || c > '9') {
+            return false;
+        }
+        i += 1;
+    }
+    return true;
+}
+
+fn is_alpha_us(c: char) -> bool {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_';
+}
+
+// Double-quote an identifier. The input is expected to have
+// passed `valid_ident`, so it cannot contain a quote; the
+// doubling is belt-and-braces only.
+pub fn quote_ident(name: &str) -> String {
+    let mut out = String::from("\"");
+    let mut i = 0;
+    while i < name.len() {
+        if name[i] == '"' {
+            out += "\"\"";
+        } else {
+            out = out + substr(name, i, i + 1);
+        }
+        i += 1;
+    }
+    out += "\"";
+    return out;
+}
+
+fn substr(s: &str, start: i32, end: i32) -> String {
+    // Byte-wise copy; identifiers are ASCII-only.
+    let mut out = String::from("");
+    let mut i = start;
+    while i < end && i < s.len() {
+        out.push(s[i]);
+        i += 1;
+    }
+    return out;
+}
+
+fn check_ident(kind: &str, name: &str) -> Result<(), String> {
+    if valid_ident(name) {
+        return Ok(());
+    }
+    let mut msg = String::from("orm: invalid ");
+    msg += kind;
+    msg += " identifier: ";
+    msg = msg + String::from(name);
+    return Err(msg);
+}
+
+// A DDL fragment the developer supplies in code (column SQL
+// type or default expression). Restricted to a conservative
+// charset — lowercase letters, digits, space, parentheses,
+// comma, dot, underscore — which covers types such as
+// "bigint generated always as identity", "varchar(255)",
+// "double precision", "timestamp with time zone" and
+// defaults such as "true", "0", "now()". Quotes, semicolons
+// and comment markers are rejected, so a fragment cannot
+// break out of the DDL statement.
+pub fn valid_ddl_fragment(text: &str) -> bool {
+    if text.is_empty() || text.len() > 128 {
+        return false;
+    }
+    let mut i = 0;
+    while i < text.len() {
+        let c = text[i];
+        let ok = (c >= 'a' && c <= 'z')
+            || (c >= '0' && c <= '9')
+            || c == ' '
+            || c == '('
+            || c == ')'
+            || c == ','
+            || c == '.'
+            || c == '_';
+        if !ok {
+            return false;
+        }
+        i += 1;
+    }
+    return true;
+}
+
+fn check_fragment(kind: &str, text: &str) -> Result<(), String> {
+    if valid_ddl_fragment(text) {
+        return Ok(());
+    }
+    let mut msg = String::from("orm: invalid ");
+    msg += kind;
+    msg += " fragment: ";
+    msg = msg + String::from(text);
+    return Err(msg);
+}
+
+// ---------- table mapping ----------
+
+// A table description: name plus parallel column columns.
+// `pk_index` is the index of the primary-key column or -1.
+// `defaults[i]` is "" when the column has no default.
+pub struct Table {
+    name: String,
+    col_names: Vec<String>,
+    col_types: Vec<String>,
+    col_not_null: Vec<i32>,
+    col_defaults: Vec<String>,
+    pk_index: i32,
+}
+
+pub fn new_table(name: &str) -> Table {
+    let names: Vec<String> = Vec::new();
+    let types: Vec<String> = Vec::new();
+    let not_null: Vec<i32> = Vec::new();
+    let defaults: Vec<String> = Vec::new();
+    return Table {
+        name: String::from(name),
+        col_names: names,
+        col_types: types,
+        col_not_null: not_null,
+        col_defaults: defaults,
+        pk_index: -1,
+    };
+}
+
+fn table_col_index(table: &Table, column: &str) -> i32 {
+    let mut i = 0;
+    while i < table.col_names.len() {
+        if table.col_names[i] == column {
+            return i;
+        }
+        i += 1;
+    }
+    return -1;
+}
+
+// Add a column. `sql_type` is a DDL fragment such as
+// "bigint", "text", "boolean", "double precision" or
+// "bigint generated always as identity" (see
+// `valid_ddl_fragment` for the allowed charset).
+pub fn table_add_column(
+    table: &mut Table,
+    column: &str,
+    sql_type: &str,
+) -> Result<(), String> {
+    check_ident("column", column)?;
+    check_fragment("column type", sql_type)?;
+    if table_col_index(&*table, column) >= 0 {
+        let mut msg = String::from("orm: duplicate column: ");
+        msg = msg + String::from(column);
+        return Err(msg);
+    }
+    push_string(&mut table.col_names, String::from(column));
+    push_string(&mut table.col_types, String::from(sql_type));
+    push_i32(&mut table.col_not_null, 0);
+    push_string(&mut table.col_defaults, String::from(""));
+    return Ok(());
+}
+
+pub fn table_set_pk(table: &mut Table, column: &str) -> Result<(), String> {
+    let idx = table_col_index(&*table, column);
+    if idx < 0 {
+        let mut msg = String::from("orm: primary key column not in table: ");
+        msg = msg + String::from(column);
+        return Err(msg);
+    }
+    table.pk_index = idx;
+    return Ok(());
+}
+
+pub fn table_column_not_null(
+    table: &mut Table,
+    column: &str,
+) -> Result<(), String> {
+    let idx = table_col_index(&*table, column);
+    if idx < 0 {
+        let mut msg = String::from("orm: column not in table: ");
+        msg = msg + String::from(column);
+        return Err(msg);
+    }
+    set_i32(&mut table.col_not_null, idx, 1);
+    return Ok(());
+}
+
+// `default_sql` is a DDL fragment such as "true", "0" or
+// "now()" (see `valid_ddl_fragment`).
+pub fn table_column_default(
+    table: &mut Table,
+    column: &str,
+    default_sql: &str,
+) -> Result<(), String> {
+    check_fragment("column default", default_sql)?;
+    let idx = table_col_index(&*table, column);
+    if idx < 0 {
+        let mut msg = String::from("orm: column not in table: ");
+        msg = msg + String::from(column);
+        return Err(msg);
+    }
+    set_string(&mut table.col_defaults, idx, String::from(default_sql));
+    return Ok(());
+}
+
+pub fn table_column_count(table: &Table) -> i32 {
+    return table.col_names.len();
+}
+
+pub fn table_column_name(table: &Table, index: i32) -> String {
+    if index < 0 || index >= table.col_names.len() {
+        return String::from("");
+    }
+    return table.col_names[index].clone();
+}
+
+// `create table if not exists "users" ("id" bigint
+// generated always as identity primary key, "name" text
+// not null, ...)` — one line, exact format unit-tested.
+pub fn create_table_sql(table: &Table) -> Result<String, String> {
+    check_ident("table", &table.name.clone())?;
+    if table.col_names.len() == 0 {
+        return Err(String::from("orm: table has no columns"));
+    }
+    let mut sql = String::from("create table if not exists ");
+    sql = sql + quote_ident(&table.name.clone());
+    sql += " (";
+    let mut i = 0;
+    while i < table.col_names.len() {
+        if i > 0 {
+            sql += ", ";
+        }
+        sql = sql + quote_ident(&table.col_names[i].clone());
+        sql += " ";
+        sql = sql + table.col_types[i].clone();
+        if i == table.pk_index {
+            sql += " primary key";
+        }
+        if table.col_not_null[i] != 0 {
+            sql += " not null";
+        }
+        if !table.col_defaults[i].is_empty() {
+            sql += " default ";
+            sql = sql + table.col_defaults[i].clone();
+        }
+        i += 1;
+    }
+    sql += ")";
+    return Ok(sql);
+}
+
+pub fn drop_table_sql(table: &Table) -> Result<String, String> {
+    check_ident("table", &table.name.clone())?;
+    let mut sql = String::from("drop table if exists ");
+    sql = sql + quote_ident(&table.name.clone());
+    return Ok(sql);
+}
+
+// ---------- parallel-column helpers ----------
+
+fn push_string(col: &mut Vec<String>, value: String) {
+    col.push(value);
+}
+
+fn push_i32(col: &mut Vec<i32>, value: i32) {
+    col.push(value);
+}
+
+fn push_i64(col: &mut Vec<i64>, value: i64) {
+    col.push(value);
+}
+
+fn set_i32(col: &mut Vec<i32>, index: i32, value: i32) {
+    col[index] = value;
+}
+
+fn set_string(col: &mut Vec<String>, index: i32, value: String) {
+    col[index] = value;
+}
+
+// ---------- where clauses (shared by select/update/delete) ----------
+
+// Comparison operators the builder will emit. `!=` is
+// normalised to `<>`; `like` / `ilike` are matched
+// case-insensitively and emitted lowercase. Anything else
+// is an error — operators cannot be bound parameters, so
+// they are whitelisted, never interpolated freely.
+fn normalize_op(op: &str) -> Result<String, String> {
+    let lower = String::from(op).to_lowercase();
+    if lower == "!=" {
+        return Ok(String::from("<>"));
+    }
+    if lower == "=" || lower == "<>" || lower == "<" || lower == "<="
+        || lower == ">" || lower == ">=" || lower == "like"
+        || lower == "ilike"
+    {
+        return Ok(lower);
+    }
+    let mut msg = String::from("orm: unsupported operator: ");
+    msg = msg + String::from(op);
+    return Err(msg);
+}
+
+// Placeholder for the parameter that is about to be pushed:
+// parameters are numbered in push order, so a fragment
+// always refers to its own value no matter in which order
+// the caller adds set/where/limit clauses.
+fn next_placeholder(params: &pg::Params) -> String {
+    let mut out = String::from("$");
+    out = out + (pg::params_len(&*params) + 1).to_string();
+    return out;
+}
+
+fn where_cmp_fragment(
+    params: &mut pg::Params,
+    column: &str,
+    op: &str,
+) -> Result<String, String> {
+    check_ident("column", column)?;
+    let normalized = normalize_op(op)?;
+    let mut fragment = quote_ident(column);
+    fragment += " ";
+    fragment = fragment + normalized;
+    fragment += " ";
+    fragment = fragment + next_placeholder(&*params);
+    return Ok(fragment);
+}
+
+fn add_where_int(
+    fragments: &mut Vec<String>,
+    params: &mut pg::Params,
+    column: &str,
+    op: &str,
+    value: i64,
+) -> Result<(), String> {
+    let fragment = where_cmp_fragment(&mut *params, column, op)?;
+    pg::params_push_int(&mut *params, value);
+    push_string(&mut *fragments, fragment);
+    return Ok(());
+}
+
+fn add_where_float(
+    fragments: &mut Vec<String>,
+    params: &mut pg::Params,
+    column: &str,
+    op: &str,
+    value: f64,
+) -> Result<(), String> {
+    let fragment = where_cmp_fragment(&mut *params, column, op)?;
+    pg::params_push_float(&mut *params, value);
+    push_string(&mut *fragments, fragment);
+    return Ok(());
+}
+
+fn add_where_bool(
+    fragments: &mut Vec<String>,
+    params: &mut pg::Params,
+    column: &str,
+    op: &str,
+    value: bool,
+) -> Result<(), String> {
+    let fragment = where_cmp_fragment(&mut *params, column, op)?;
+    pg::params_push_bool(&mut *params, value);
+    push_string(&mut *fragments, fragment);
+    return Ok(());
+}
+
+fn add_where_text(
+    fragments: &mut Vec<String>,
+    params: &mut pg::Params,
+    column: &str,
+    op: &str,
+    value: &str,
+) -> Result<(), String> {
+    let fragment = where_cmp_fragment(&mut *params, column, op)?;
+    pg::params_push_text(&mut *params, value);
+    push_string(&mut *fragments, fragment);
+    return Ok(());
+}
+
+fn add_where_null(
+    fragments: &mut Vec<String>,
+    column: &str,
+    negated: bool,
+) -> Result<(), String> {
+    check_ident("column", column)?;
+    let mut fragment = quote_ident(column);
+    if negated {
+        fragment += " is not null";
+    } else {
+        fragment += " is null";
+    }
+    push_string(&mut *fragments, fragment);
+    return Ok(());
+}
+
+fn add_where_in_int(
+    fragments: &mut Vec<String>,
+    params: &mut pg::Params,
+    column: &str,
+    values: &Vec<i64>,
+) -> Result<(), String> {
+    check_ident("column", column)?;
+    if values.len() == 0 {
+        // `in ()` is invalid SQL and silently matching
+        // nothing would hide bugs; make the caller decide.
+        return Err(String::from("orm: where_in with no values"));
+    }
+    let mut fragment = quote_ident(column);
+    fragment += " in (";
+    let mut i = 0;
+    while i < values.len() {
+        if i > 0 {
+            fragment += ", ";
+        }
+        fragment = fragment + next_placeholder(&*params);
+        pg::params_push_int(&mut *params, values[i]);
+        i += 1;
+    }
+    fragment += ")";
+    push_string(&mut *fragments, fragment);
+    return Ok(());
+}
+
+fn add_where_in_text(
+    fragments: &mut Vec<String>,
+    params: &mut pg::Params,
+    column: &str,
+    values: &Vec<String>,
+) -> Result<(), String> {
+    check_ident("column", column)?;
+    if values.len() == 0 {
+        return Err(String::from("orm: where_in with no values"));
+    }
+    let mut fragment = quote_ident(column);
+    fragment += " in (";
+    let mut i = 0;
+    while i < values.len() {
+        if i > 0 {
+            fragment += ", ";
+        }
+        fragment = fragment + next_placeholder(&*params);
+        pg::params_push_text(&mut *params, &values[i].clone());
+        i += 1;
+    }
+    fragment += ")";
+    push_string(&mut *fragments, fragment);
+    return Ok(());
+}
+
+fn join_where(fragments: &Vec<String>) -> String {
+    let mut out = String::from("");
+    let mut i = 0;
+    while i < fragments.len() {
+        if i == 0 {
+            out += " where ";
+        } else {
+            out += " and ";
+        }
+        out = out + fragments[i].clone();
+        i += 1;
+    }
+    return out;
+}
+
+// ---------- select ----------
+
+// A select builder. With no columns added it selects `*`;
+// `count_star` (via `select_count_from`) selects `count(*)`
+// and ignores columns. `limit` / `offset` are -1 when unset
+// and are bound as parameters like every other value; their
+// placeholder numbers are fixed when `select_limit` /
+// `select_offset` is called, so call them after the where
+// clauses for the conventional numbering (any order is
+// still correct SQL).
+pub struct Select {
+    table: String,
+    columns: Vec<String>,
+    count_star: i32,
+    where_fragments: Vec<String>,
+    params: pg::Params,
+    order_column: String,
+    order_desc: i32,
+    limit_placeholder: String,
+    offset_placeholder: String,
+}
+
+pub fn select_from(table: &str) -> Select {
+    let columns: Vec<String> = Vec::new();
+    let fragments: Vec<String> = Vec::new();
+    return Select {
+        table: String::from(table),
+        columns: columns,
+        count_star: 0,
+        where_fragments: fragments,
+        params: pg::new_params(),
+        order_column: String::from(""),
+        order_desc: 0,
+        limit_placeholder: String::from(""),
+        offset_placeholder: String::from(""),
+    };
+}
+
+pub fn select_count_from(table: &str) -> Select {
+    let mut query = select_from(table);
+    query.count_star = 1;
+    return query;
+}
+
+pub fn select_column(query: &mut Select, column: &str) -> Result<(), String> {
+    check_ident("column", column)?;
+    push_string(&mut query.columns, String::from(column));
+    return Ok(());
+}
+
+pub fn select_where_int(
+    query: &mut Select,
+    column: &str,
+    op: &str,
+    value: i64,
+) -> Result<(), String> {
+    return add_where_int(
+        &mut query.where_fragments,
+        &mut query.params,
+        column,
+        op,
+        value,
+    );
+}
+
+pub fn select_where_float(
+    query: &mut Select,
+    column: &str,
+    op: &str,
+    value: f64,
+) -> Result<(), String> {
+    return add_where_float(
+        &mut query.where_fragments,
+        &mut query.params,
+        column,
+        op,
+        value,
+    );
+}
+
+pub fn select_where_bool(
+    query: &mut Select,
+    column: &str,
+    op: &str,
+    value: bool,
+) -> Result<(), String> {
+    return add_where_bool(
+        &mut query.where_fragments,
+        &mut query.params,
+        column,
+        op,
+        value,
+    );
+}
+
+pub fn select_where_text(
+    query: &mut Select,
+    column: &str,
+    op: &str,
+    value: &str,
+) -> Result<(), String> {
+    return add_where_text(
+        &mut query.where_fragments,
+        &mut query.params,
+        column,
+        op,
+        value,
+    );
+}
+
+pub fn select_where_eq_int(
+    query: &mut Select,
+    column: &str,
+    value: i64,
+) -> Result<(), String> {
+    return select_where_int(&mut *query, column, "=", value);
+}
+
+pub fn select_where_eq_text(
+    query: &mut Select,
+    column: &str,
+    value: &str,
+) -> Result<(), String> {
+    return select_where_text(&mut *query, column, "=", value);
+}
+
+pub fn select_where_null(
+    query: &mut Select,
+    column: &str,
+) -> Result<(), String> {
+    return add_where_null(&mut query.where_fragments, column, false);
+}
+
+pub fn select_where_not_null(
+    query: &mut Select,
+    column: &str,
+) -> Result<(), String> {
+    return add_where_null(&mut query.where_fragments, column, true);
+}
+
+pub fn select_where_in_int(
+    query: &mut Select,
+    column: &str,
+    values: &Vec<i64>,
+) -> Result<(), String> {
+    return add_where_in_int(
+        &mut query.where_fragments,
+        &mut query.params,
+        column,
+        &*values,
+    );
+}
+
+pub fn select_where_in_text(
+    query: &mut Select,
+    column: &str,
+    values: &Vec<String>,
+) -> Result<(), String> {
+    return add_where_in_text(
+        &mut query.where_fragments,
+        &mut query.params,
+        column,
+        &*values,
+    );
+}
+
+pub fn select_order_by(
+    query: &mut Select,
+    column: &str,
+    descending: bool,
+) -> Result<(), String> {
+    check_ident("column", column)?;
+    query.order_column = String::from(column);
+    if descending {
+        query.order_desc = 1;
+    } else {
+        query.order_desc = 0;
+    }
+    return Ok(());
+}
+
+pub fn select_limit(query: &mut Select, limit: i64) -> Result<(), String> {
+    if limit < 0 {
+        return Err(String::from("orm: negative limit"));
+    }
+    if !query.limit_placeholder.is_empty() {
+        return Err(String::from("orm: limit already set"));
+    }
+    query.limit_placeholder = next_placeholder(&query.params);
+    pg::params_push_int(&mut query.params, limit);
+    return Ok(());
+}
+
+pub fn select_offset(query: &mut Select, offset: i64) -> Result<(), String> {
+    if offset < 0 {
+        return Err(String::from("orm: negative offset"));
+    }
+    if !query.offset_placeholder.is_empty() {
+        return Err(String::from("orm: offset already set"));
+    }
+    query.offset_placeholder = next_placeholder(&query.params);
+    pg::params_push_int(&mut query.params, offset);
+    return Ok(());
+}
+
+pub fn select_sql(query: &Select) -> Result<String, String> {
+    check_ident("table", &query.table.clone())?;
+    let mut sql = String::from("select ");
+    if query.count_star != 0 {
+        sql += "count(*)";
+    } else if query.columns.len() == 0 {
+        sql += "*";
+    } else {
+        let mut i = 0;
+        while i < query.columns.len() {
+            if i > 0 {
+                sql += ", ";
+            }
+            sql = sql + quote_ident(&query.columns[i].clone());
+            i += 1;
+        }
+    }
+    sql += " from ";
+    sql = sql + quote_ident(&query.table.clone());
+    sql = sql + join_where(&query.where_fragments);
+    if !query.order_column.is_empty() {
+        sql += " order by ";
+        sql = sql + quote_ident(&query.order_column.clone());
+        if query.order_desc != 0 {
+            sql += " desc";
+        } else {
+            sql += " asc";
+        }
+    }
+    if !query.limit_placeholder.is_empty() {
+        sql += " limit ";
+        sql = sql + query.limit_placeholder.clone();
+    }
+    if !query.offset_placeholder.is_empty() {
+        sql += " offset ";
+        sql = sql + query.offset_placeholder.clone();
+    }
+    return Ok(sql);
+}
+
+// ---------- insert ----------
+
+pub struct Insert {
+    table: String,
+    columns: Vec<String>,
+    params: pg::Params,
+    returning: String,
+}
+
+pub fn insert_into(table: &str) -> Insert {
+    let columns: Vec<String> = Vec::new();
+    return Insert {
+        table: String::from(table),
+        columns: columns,
+        params: pg::new_params(),
+        returning: String::from(""),
+    };
+}
+
+fn insert_column(insert: &mut Insert, column: &str) -> Result<(), String> {
+    check_ident("column", column)?;
+    let mut i = 0;
+    while i < insert.columns.len() {
+        if insert.columns[i] == column {
+            let mut msg = String::from("orm: duplicate insert column: ");
+            msg = msg + String::from(column);
+            return Err(msg);
+        }
+        i += 1;
+    }
+    push_string(&mut insert.columns, String::from(column));
+    return Ok(());
+}
+
+pub fn insert_int(
+    insert: &mut Insert,
+    column: &str,
+    value: i64,
+) -> Result<(), String> {
+    insert_column(&mut *insert, column)?;
+    pg::params_push_int(&mut insert.params, value);
+    return Ok(());
+}
+
+pub fn insert_float(
+    insert: &mut Insert,
+    column: &str,
+    value: f64,
+) -> Result<(), String> {
+    insert_column(&mut *insert, column)?;
+    pg::params_push_float(&mut insert.params, value);
+    return Ok(());
+}
+
+pub fn insert_bool(
+    insert: &mut Insert,
+    column: &str,
+    value: bool,
+) -> Result<(), String> {
+    insert_column(&mut *insert, column)?;
+    pg::params_push_bool(&mut insert.params, value);
+    return Ok(());
+}
+
+pub fn insert_text(
+    insert: &mut Insert,
+    column: &str,
+    value: &str,
+) -> Result<(), String> {
+    insert_column(&mut *insert, column)?;
+    pg::params_push_text(&mut insert.params, value);
+    return Ok(());
+}
+
+pub fn insert_null(insert: &mut Insert, column: &str) -> Result<(), String> {
+    insert_column(&mut *insert, column)?;
+    pg::params_push_null(&mut insert.params);
+    return Ok(());
+}
+
+// Add `returning "column"` — typically the generated
+// primary key, read back with `exec_insert_id`.
+pub fn insert_returning(
+    insert: &mut Insert,
+    column: &str,
+) -> Result<(), String> {
+    check_ident("column", column)?;
+    insert.returning = String::from(column);
+    return Ok(());
+}
+
+pub fn insert_sql(insert: &Insert) -> Result<String, String> {
+    check_ident("table", &insert.table.clone())?;
+    if insert.columns.len() == 0 {
+        return Err(String::from("orm: insert with no columns"));
+    }
+    let mut sql = String::from("insert into ");
+    sql = sql + quote_ident(&insert.table.clone());
+    sql += " (";
+    let mut i = 0;
+    while i < insert.columns.len() {
+        if i > 0 {
+            sql += ", ";
+        }
+        sql = sql + quote_ident(&insert.columns[i].clone());
+        i += 1;
+    }
+    sql += ") values (";
+    let mut j = 0;
+    while j < insert.columns.len() {
+        if j > 0 {
+            sql += ", ";
+        }
+        sql += "$";
+        sql = sql + (j + 1).to_string();
+        j += 1;
+    }
+    sql += ")";
+    if !insert.returning.is_empty() {
+        sql += " returning ";
+        sql = sql + quote_ident(&insert.returning.clone());
+    }
+    return Ok(sql);
+}
+
+// ---------- update ----------
+
+// An update builder. `update_sql` refuses to generate an
+// update with no where clause unless `update_allow_all`
+// was called — a full-table update should be a deliberate
+// choice, not a forgotten where.
+pub struct Update {
+    table: String,
+    set_fragments: Vec<String>,
+    set_columns: Vec<String>,
+    where_fragments: Vec<String>,
+    params: pg::Params,
+    allow_all: i32,
+}
+
+pub fn update_table(table: &str) -> Update {
+    let set_fragments: Vec<String> = Vec::new();
+    let set_columns: Vec<String> = Vec::new();
+    let fragments: Vec<String> = Vec::new();
+    return Update {
+        table: String::from(table),
+        set_fragments: set_fragments,
+        set_columns: set_columns,
+        where_fragments: fragments,
+        params: pg::new_params(),
+        allow_all: 0,
+    };
+}
+
+fn update_set_column(
+    update: &mut Update,
+    column: &str,
+) -> Result<String, String> {
+    check_ident("column", column)?;
+    let mut i = 0;
+    while i < update.set_columns.len() {
+        if update.set_columns[i] == column {
+            let mut msg = String::from("orm: duplicate set column: ");
+            msg = msg + String::from(column);
+            return Err(msg);
+        }
+        i += 1;
+    }
+    push_string(&mut update.set_columns, String::from(column));
+    let mut fragment = quote_ident(column);
+    fragment += " = ";
+    fragment = fragment + next_placeholder(&update.params);
+    return Ok(fragment);
+}
+
+pub fn update_set_int(
+    update: &mut Update,
+    column: &str,
+    value: i64,
+) -> Result<(), String> {
+    let fragment = update_set_column(&mut *update, column)?;
+    pg::params_push_int(&mut update.params, value);
+    push_string(&mut update.set_fragments, fragment);
+    return Ok(());
+}
+
+pub fn update_set_float(
+    update: &mut Update,
+    column: &str,
+    value: f64,
+) -> Result<(), String> {
+    let fragment = update_set_column(&mut *update, column)?;
+    pg::params_push_float(&mut update.params, value);
+    push_string(&mut update.set_fragments, fragment);
+    return Ok(());
+}
+
+pub fn update_set_bool(
+    update: &mut Update,
+    column: &str,
+    value: bool,
+) -> Result<(), String> {
+    let fragment = update_set_column(&mut *update, column)?;
+    pg::params_push_bool(&mut update.params, value);
+    push_string(&mut update.set_fragments, fragment);
+    return Ok(());
+}
+
+pub fn update_set_text(
+    update: &mut Update,
+    column: &str,
+    value: &str,
+) -> Result<(), String> {
+    let fragment = update_set_column(&mut *update, column)?;
+    pg::params_push_text(&mut update.params, value);
+    push_string(&mut update.set_fragments, fragment);
+    return Ok(());
+}
+
+pub fn update_set_null(
+    update: &mut Update,
+    column: &str,
+) -> Result<(), String> {
+    let fragment = update_set_column(&mut *update, column)?;
+    pg::params_push_null(&mut update.params);
+    push_string(&mut update.set_fragments, fragment);
+    return Ok(());
+}
+
+pub fn update_where_int(
+    update: &mut Update,
+    column: &str,
+    op: &str,
+    value: i64,
+) -> Result<(), String> {
+    return add_where_int(
+        &mut update.where_fragments,
+        &mut update.params,
+        column,
+        op,
+        value,
+    );
+}
+
+pub fn update_where_text(
+    update: &mut Update,
+    column: &str,
+    op: &str,
+    value: &str,
+) -> Result<(), String> {
+    return add_where_text(
+        &mut update.where_fragments,
+        &mut update.params,
+        column,
+        op,
+        value,
+    );
+}
+
+
+pub fn update_where_float(
+    update: &mut Update,
+    column: &str,
+    op: &str,
+    value: f64,
+) -> Result<(), String> {
+    return add_where_float(
+        &mut update.where_fragments,
+        &mut update.params,
+        column,
+        op,
+        value,
+    );
+}
+
+pub fn update_where_bool(
+    update: &mut Update,
+    column: &str,
+    op: &str,
+    value: bool,
+) -> Result<(), String> {
+    return add_where_bool(
+        &mut update.where_fragments,
+        &mut update.params,
+        column,
+        op,
+        value,
+    );
+}
+
+pub fn update_where_eq_int(
+    update: &mut Update,
+    column: &str,
+    value: i64,
+) -> Result<(), String> {
+    return update_where_int(&mut *update, column, "=", value);
+}
+
+pub fn update_where_eq_text(
+    update: &mut Update,
+    column: &str,
+    value: &str,
+) -> Result<(), String> {
+    return update_where_text(&mut *update, column, "=", value);
+}
+
+pub fn update_where_null(
+    update: &mut Update,
+    column: &str,
+) -> Result<(), String> {
+    return add_where_null(&mut update.where_fragments, column, false);
+}
+
+pub fn update_where_in_int(
+    update: &mut Update,
+    column: &str,
+    values: &Vec<i64>,
+) -> Result<(), String> {
+    return add_where_in_int(
+        &mut update.where_fragments,
+        &mut update.params,
+        column,
+        &*values,
+    );
+}
+
+// Permit generating an update with no where clause.
+pub fn update_allow_all(update: &mut Update) {
+    update.allow_all = 1;
+}
+
+pub fn update_sql(update: &Update) -> Result<String, String> {
+    check_ident("table", &update.table.clone())?;
+    if update.set_fragments.len() == 0 {
+        return Err(String::from("orm: update with no set columns"));
+    }
+    if update.where_fragments.len() == 0 && update.allow_all == 0 {
+        return Err(String::from(
+            "orm: update with no where clause (call update_allow_all to permit)",
+        ));
+    }
+    let mut sql = String::from("update ");
+    sql = sql + quote_ident(&update.table.clone());
+    sql += " set ";
+    let mut i = 0;
+    while i < update.set_fragments.len() {
+        if i > 0 {
+            sql += ", ";
+        }
+        sql = sql + update.set_fragments[i].clone();
+        i += 1;
+    }
+    sql = sql + join_where(&update.where_fragments);
+    return Ok(sql);
+}
+
+// ---------- delete ----------
+
+// A delete builder, with the same no-where guard as
+// update (`delete_allow_all`).
+pub struct Delete {
+    table: String,
+    where_fragments: Vec<String>,
+    params: pg::Params,
+    allow_all: i32,
+}
+
+pub fn delete_from(table: &str) -> Delete {
+    let fragments: Vec<String> = Vec::new();
+    return Delete {
+        table: String::from(table),
+        where_fragments: fragments,
+        params: pg::new_params(),
+        allow_all: 0,
+    };
+}
+
+pub fn delete_where_int(
+    delete: &mut Delete,
+    column: &str,
+    op: &str,
+    value: i64,
+) -> Result<(), String> {
+    return add_where_int(
+        &mut delete.where_fragments,
+        &mut delete.params,
+        column,
+        op,
+        value,
+    );
+}
+
+pub fn delete_where_text(
+    delete: &mut Delete,
+    column: &str,
+    op: &str,
+    value: &str,
+) -> Result<(), String> {
+    return add_where_text(
+        &mut delete.where_fragments,
+        &mut delete.params,
+        column,
+        op,
+        value,
+    );
+}
+
+
+pub fn delete_where_float(
+    delete: &mut Delete,
+    column: &str,
+    op: &str,
+    value: f64,
+) -> Result<(), String> {
+    return add_where_float(
+        &mut delete.where_fragments,
+        &mut delete.params,
+        column,
+        op,
+        value,
+    );
+}
+
+pub fn delete_where_bool(
+    delete: &mut Delete,
+    column: &str,
+    op: &str,
+    value: bool,
+) -> Result<(), String> {
+    return add_where_bool(
+        &mut delete.where_fragments,
+        &mut delete.params,
+        column,
+        op,
+        value,
+    );
+}
+
+pub fn delete_where_eq_int(
+    delete: &mut Delete,
+    column: &str,
+    value: i64,
+) -> Result<(), String> {
+    return delete_where_int(&mut *delete, column, "=", value);
+}
+
+pub fn delete_where_eq_text(
+    delete: &mut Delete,
+    column: &str,
+    value: &str,
+) -> Result<(), String> {
+    return delete_where_text(&mut *delete, column, "=", value);
+}
+
+pub fn delete_where_null(
+    delete: &mut Delete,
+    column: &str,
+) -> Result<(), String> {
+    return add_where_null(&mut delete.where_fragments, column, false);
+}
+
+pub fn delete_where_in_int(
+    delete: &mut Delete,
+    column: &str,
+    values: &Vec<i64>,
+) -> Result<(), String> {
+    return add_where_in_int(
+        &mut delete.where_fragments,
+        &mut delete.params,
+        column,
+        &*values,
+    );
+}
+
+// Permit generating a delete with no where clause.
+pub fn delete_allow_all(delete: &mut Delete) {
+    delete.allow_all = 1;
+}
+
+pub fn delete_sql(delete: &Delete) -> Result<String, String> {
+    check_ident("table", &delete.table.clone())?;
+    if delete.where_fragments.len() == 0 && delete.allow_all == 0 {
+        return Err(String::from(
+            "orm: delete with no where clause (call delete_allow_all to permit)",
+        ));
+    }
+    let mut sql = String::from("delete from ");
+    sql = sql + quote_ident(&delete.table.clone());
+    sql = sql + join_where(&delete.where_fragments);
+    return Ok(sql);
+}
+
+// ---------- execution ----------
+//
+// Every executor generates the SQL (validating identifiers
+// again) and runs it through `pg::query_params`, so values
+// are bound parameters on the wire. `result` and `err` are
+// out-parameters, matching the `pg` API shape; on a server
+// error the returned `Err` string is `pg::format_error` of
+// the preserved `PgError`.
+
+fn run_params(
+    client: &mut pg::Client,
+    sql: &str,
+    params: &pg::Params,
+    result: &mut pg::ResultSet,
+    err: &mut pg::PgError,
+) -> Result<(), String> {
+    match pg::query_params(&mut *client, sql, &*params, &mut *result, &mut *err) {
+        Ok(()) => return Ok(()),
+        Err(_) => return Err(pg::format_error(&*err)),
+    }
+}
+
+fn run_simple(
+    client: &mut pg::Client,
+    sql: &str,
+    result: &mut pg::ResultSet,
+    err: &mut pg::PgError,
+) -> Result<(), String> {
+    match pg::query(&mut *client, sql, &mut *result, &mut *err) {
+        Ok(()) => return Ok(()),
+        Err(_) => return Err(pg::format_error(&*err)),
+    }
+}
+
+pub fn exec_select(
+    client: &mut pg::Client,
+    query: &Select,
+    result: &mut pg::ResultSet,
+    err: &mut pg::PgError,
+) -> Result<(), String> {
+    let sql = select_sql(&*query)?;
+    return run_params(&mut *client, &sql, &query.params, &mut *result, &mut *err);
+}
+
+// Row count of a `select_count_from` query.
+pub fn exec_count(
+    client: &mut pg::Client,
+    query: &Select,
+    err: &mut pg::PgError,
+) -> Result<i64, String> {
+    let mut result = pg::empty_result();
+    exec_select(&mut *client, &*query, &mut result, &mut *err)?;
+    if pg::result_rows(&result) != 1 {
+        return Err(String::from("orm: count query returned no row"));
+    }
+    return pg::get_int(&result, 0, 0);
+}
+
+// Rows affected by the insert (from the command tag), or
+// -1 when the server did not report a count.
+pub fn exec_insert(
+    client: &mut pg::Client,
+    insert: &Insert,
+    result: &mut pg::ResultSet,
+    err: &mut pg::PgError,
+) -> Result<i64, String> {
+    let sql = insert_sql(&*insert)?;
+    run_params(&mut *client, &sql, &insert.params, &mut *result, &mut *err)?;
+    return Ok(result.rows_affected);
+}
+
+// Insert with `insert_returning` set; returns the returned
+// column of the first row as an integer (the usual
+// generated-primary-key case).
+pub fn exec_insert_id(
+    client: &mut pg::Client,
+    insert: &Insert,
+    err: &mut pg::PgError,
+) -> Result<i64, String> {
+    if insert.returning.is_empty() {
+        return Err(String::from(
+            "orm: exec_insert_id needs insert_returning first",
+        ));
+    }
+    let mut result = pg::empty_result();
+    exec_insert(&mut *client, &*insert, &mut result, &mut *err)?;
+    if pg::result_rows(&result) != 1 {
+        return Err(String::from("orm: insert returning gave no row"));
+    }
+    return pg::get_int(&result, 0, 0);
+}
+
+pub fn exec_update(
+    client: &mut pg::Client,
+    update: &Update,
+    result: &mut pg::ResultSet,
+    err: &mut pg::PgError,
+) -> Result<i64, String> {
+    let sql = update_sql(&*update)?;
+    run_params(&mut *client, &sql, &update.params, &mut *result, &mut *err)?;
+    return Ok(result.rows_affected);
+}
+
+pub fn exec_delete(
+    client: &mut pg::Client,
+    delete: &Delete,
+    result: &mut pg::ResultSet,
+    err: &mut pg::PgError,
+) -> Result<i64, String> {
+    let sql = delete_sql(&*delete)?;
+    run_params(&mut *client, &sql, &delete.params, &mut *result, &mut *err)?;
+    return Ok(result.rows_affected);
+}
+
+// Create the table if it does not exist (simple query; the
+// DDL contains no values, only validated identifiers and
+// DDL fragments).
+pub fn exec_create_table(
+    client: &mut pg::Client,
+    table: &Table,
+    err: &mut pg::PgError,
+) -> Result<(), String> {
+    let sql = create_table_sql(&*table)?;
+    let mut result = pg::empty_result();
+    return run_simple(&mut *client, &sql, &mut result, &mut *err);
+}
+
+pub fn exec_drop_table(
+    client: &mut pg::Client,
+    table: &Table,
+    err: &mut pg::PgError,
+) -> Result<(), String> {
+    let sql = drop_table_sql(&*table)?;
+    let mut result = pg::empty_result();
+    return run_simple(&mut *client, &sql, &mut result, &mut *err);
+}
+
+// ---------- row mapping ----------
+//
+// Read cells by column name so a struct is filled from a
+// row without depending on column order:
+//
+//   struct User { id: i64, name: String, age: i64 }
+//   fn user_from_row(result: &pg::ResultSet, row: i32)
+//       -> Result<User, String> { ... }
+//
+// (A struct cannot be a `Result` payload in Ferra codegen,
+// so in practice `from_row` fills an out-parameter struct
+// and returns `Result<(), String>`; see the demo.)
+
+pub fn row_column_index(result: &pg::ResultSet, column: &str) -> i32 {
+    let mut i = 0;
+    while i < pg::result_cols(&*result) {
+        if pg::col_name(&*result, i) == column {
+            return i;
+        }
+        i += 1;
+    }
+    return -1;
+}
+
+fn row_index_or_err(result: &pg::ResultSet, column: &str) -> Result<i32, String> {
+    let idx = row_column_index(&*result, column);
+    if idx < 0 {
+        let mut msg = String::from("orm: result has no column: ");
+        msg = msg + String::from(column);
+        return Err(msg);
+    }
+    return Ok(idx);
+}
+
+pub fn row_is_null(
+    result: &pg::ResultSet,
+    row: i32,
+    column: &str,
+) -> Result<bool, String> {
+    let idx = row_index_or_err(&*result, column)?;
+    return Ok(pg::is_null(&*result, row, idx));
+}
+
+pub fn row_int(
+    result: &pg::ResultSet,
+    row: i32,
+    column: &str,
+) -> Result<i64, String> {
+    let idx = row_index_or_err(&*result, column)?;
+    return pg::get_int(&*result, row, idx);
+}
+
+pub fn row_float(
+    result: &pg::ResultSet,
+    row: i32,
+    column: &str,
+) -> Result<f64, String> {
+    let idx = row_index_or_err(&*result, column)?;
+    return pg::get_float(&*result, row, idx);
+}
+
+pub fn row_bool(
+    result: &pg::ResultSet,
+    row: i32,
+    column: &str,
+) -> Result<bool, String> {
+    let idx = row_index_or_err(&*result, column)?;
+    return pg::get_bool(&*result, row, idx);
+}
+
+// Text cell; NULL is an error here (use `row_is_null` /
+// `row_text_or` for nullable columns) so NULL is never
+// silently read as "".
+pub fn row_text(
+    result: &pg::ResultSet,
+    row: i32,
+    column: &str,
+) -> Result<String, String> {
+    let idx = row_index_or_err(&*result, column)?;
+    if pg::is_null(&*result, row, idx) {
+        let mut msg = String::from("orm: column is null: ");
+        msg = msg + String::from(column);
+        return Err(msg);
+    }
+    return Ok(pg::get_text(&*result, row, idx));
+}
+
+pub fn row_text_or(
+    result: &pg::ResultSet,
+    row: i32,
+    column: &str,
+    fallback: &str,
+) -> Result<String, String> {
+    let idx = row_index_or_err(&*result, column)?;
+    if pg::is_null(&*result, row, idx) {
+        return Ok(String::from(fallback));
+    }
+    return Ok(pg::get_text(&*result, row, idx));
+}
+
+pub fn row_int_or(
+    result: &pg::ResultSet,
+    row: i32,
+    column: &str,
+    fallback: i64,
+) -> Result<i64, String> {
+    let idx = row_index_or_err(&*result, column)?;
+    if pg::is_null(&*result, row, idx) {
+        return Ok(fallback);
+    }
+    return pg::get_int(&*result, row, idx);
+}
+
+// Check that every column of `table` is present (by name)
+// in `result` — catches schema drift between the mapping
+// and the database before rows are mapped. Extra result
+// columns are allowed.
+pub fn check_table_columns(
+    table: &Table,
+    result: &pg::ResultSet,
+) -> Result<(), String> {
+    let mut i = 0;
+    while i < table.col_names.len() {
+        if row_column_index(&*result, &table.col_names[i].clone()) < 0 {
+            let mut msg = String::from("orm: result is missing table column: ");
+            msg = msg + table.col_names[i].clone();
+            return Err(msg);
+        }
+        i += 1;
+    }
+    return Ok(());
+}
+
+// ---------- migrations ----------
+//
+// A migration set is an ordered list of (version, name,
+// up SQL, down SQL). Versions are positive and must be
+// added in strictly ascending order. Applied versions are
+// recorded in the `ferra_migrations` table:
+//
+//   create table if not exists "ferra_migrations"
+//     ("version" bigint primary key, "name" text not null,
+//      "applied_at" timestamptz not null default now())
+//
+// The up/down scripts are developer-written SQL run through
+// the simple query protocol (so a script may contain
+// several statements) inside a transaction together with
+// the version-table insert/delete: a migration either
+// applies completely or not at all. Migrations before a
+// failing one stay applied. Scripts must not contain their
+// own BEGIN/COMMIT.
+
+pub struct Migrations {
+    versions: Vec<i64>,
+    names: Vec<String>,
+    up_sqls: Vec<String>,
+    down_sqls: Vec<String>,
+}
+
+pub fn new_migrations() -> Migrations {
+    let versions: Vec<i64> = Vec::new();
+    let names: Vec<String> = Vec::new();
+    let ups: Vec<String> = Vec::new();
+    let downs: Vec<String> = Vec::new();
+    return Migrations {
+        versions: versions,
+        names: names,
+        up_sqls: ups,
+        down_sqls: downs,
+    };
+}
+
+pub fn add_migration(
+    migrations: &mut Migrations,
+    version: i64,
+    name: &str,
+    up_sql: &str,
+    down_sql: &str,
+) -> Result<(), String> {
+    if version <= 0 {
+        return Err(String::from("orm: migration version must be positive"));
+    }
+    if name.is_empty() {
+        return Err(String::from("orm: migration name is empty"));
+    }
+    if up_sql.is_empty() || down_sql.is_empty() {
+        return Err(String::from("orm: migration up/down sql is empty"));
+    }
+    let count = migrations.versions.len();
+    if count > 0 && version <= migrations.versions[count - 1] {
+        return Err(String::from(
+            "orm: migration versions must be strictly ascending",
+        ));
+    }
+    push_i64(&mut migrations.versions, version);
+    push_string(&mut migrations.names, String::from(name));
+    push_string(&mut migrations.up_sqls, String::from(up_sql));
+    push_string(&mut migrations.down_sqls, String::from(down_sql));
+    return Ok(());
+}
+
+pub fn migration_count(migrations: &Migrations) -> i32 {
+    return migrations.versions.len();
+}
+
+fn migration_index(migrations: &Migrations, version: i64) -> i32 {
+    let mut i = 0;
+    while i < migrations.versions.len() {
+        if migrations.versions[i] == version {
+            return i;
+        }
+        i += 1;
+    }
+    return -1;
+}
+
+fn contains_version(versions: &Vec<i64>, version: i64) -> bool {
+    let mut i = 0;
+    while i < versions.len() {
+        if versions[i] == version {
+            return true;
+        }
+        i += 1;
+    }
+    return false;
+}
+
+// Every applied version must be known to the set; an
+// unknown one means the database was migrated by a newer
+// (or different) codebase and planning would be guesswork.
+fn validate_applied(
+    migrations: &Migrations,
+    applied: &Vec<i64>,
+) -> Result<(), String> {
+    let mut i = 0;
+    while i < applied.len() {
+        if migration_index(&*migrations, applied[i]) < 0 {
+            let mut msg = String::from("orm: applied migration not in set: ");
+            msg = msg + applied[i].to_string();
+            return Err(msg);
+        }
+        i += 1;
+    }
+    return Ok(());
+}
+
+// Versions to apply, ascending: every set version that is
+// not yet applied. Pure; `applied` is the version-table
+// contents in any order.
+pub fn plan_up(
+    migrations: &Migrations,
+    applied: &Vec<i64>,
+) -> Result<Vec<i64>, String> {
+    validate_applied(&*migrations, &*applied)?;
+    let mut plan: Vec<i64> = Vec::new();
+    let mut i = 0;
+    while i < migrations.versions.len() {
+        if !contains_version(&*applied, migrations.versions[i]) {
+            plan.push(migrations.versions[i]);
+        }
+        i += 1;
+    }
+    return Ok(plan);
+}
+
+// Versions to roll back, descending: applied versions
+// greater than `target_version` (0 rolls back everything).
+// `target_version` must be 0 or a version in the set.
+pub fn plan_down(
+    migrations: &Migrations,
+    applied: &Vec<i64>,
+    target_version: i64,
+) -> Result<Vec<i64>, String> {
+    validate_applied(&*migrations, &*applied)?;
+    if target_version != 0 && migration_index(&*migrations, target_version) < 0 {
+        let mut msg = String::from("orm: unknown target version: ");
+        msg = msg + target_version.to_string();
+        return Err(msg);
+    }
+    let mut plan: Vec<i64> = Vec::new();
+    let mut i = migrations.versions.len() - 1;
+    while i >= 0 {
+        let version = migrations.versions[i];
+        if version > target_version && contains_version(&*applied, version) {
+            plan.push(version);
+        }
+        i -= 1;
+    }
+    return Ok(plan);
+}
+
+pub fn ensure_version_table_sql() -> String {
+    return String::from(
+        "create table if not exists \"ferra_migrations\" (\"version\" bigint primary key, \"name\" text not null, \"applied_at\" timestamptz not null default now())",
+    );
+}
+
+pub fn applied_versions_sql() -> String {
+    return String::from(
+        "select \"version\" from \"ferra_migrations\" order by \"version\" asc",
+    );
+}
+
+pub fn record_migration_sql() -> String {
+    return String::from(
+        "insert into \"ferra_migrations\" (\"version\", \"name\") values ($1, $2)",
+    );
+}
+
+pub fn delete_migration_sql() -> String {
+    return String::from(
+        "delete from \"ferra_migrations\" where \"version\" = $1",
+    );
+}
+
+// Read the applied versions, creating the version table
+// first if needed. Returns them ascending (the query
+// orders by version).
+pub fn fetch_applied_versions(
+    client: &mut pg::Client,
+    err: &mut pg::PgError,
+) -> Result<Vec<i64>, String> {
+    let mut result = pg::empty_result();
+    run_simple(
+        &mut *client,
+        &ensure_version_table_sql(),
+        &mut result,
+        &mut *err,
+    )?;
+    run_simple(
+        &mut *client,
+        &applied_versions_sql(),
+        &mut result,
+        &mut *err,
+    )?;
+    let mut applied: Vec<i64> = Vec::new();
+    let mut row = 0;
+    while row < pg::result_rows(&result) {
+        let version = pg::get_int(&result, row, 0)?;
+        applied.push(version);
+        row += 1;
+    }
+    return Ok(applied);
+}
+
+fn run_migration_step(
+    client: &mut pg::Client,
+    migrations: &Migrations,
+    version: i64,
+    up: bool,
+    err: &mut pg::PgError,
+) -> Result<(), String> {
+    let idx = migration_index(&*migrations, version);
+    let mut result = pg::empty_result();
+    run_simple(&mut *client, "begin", &mut result, &mut *err)?;
+    let script = if up {
+        migrations.up_sqls[idx].clone()
+    } else {
+        migrations.down_sqls[idx].clone()
+    };
+    let mut params = pg::new_params();
+    pg::params_push_int(&mut params, version);
+    let record_sql = if up {
+        pg::params_push_text(&mut params, &migrations.names[idx].clone());
+        record_migration_sql()
+    } else {
+        delete_migration_sql()
+    };
+    let step = run_simple(&mut *client, &script, &mut result, &mut *err);
+    let recorded = match step {
+        Ok(()) => run_params(
+            &mut *client,
+            &record_sql,
+            &params,
+            &mut result,
+            &mut *err,
+        ),
+        Err(e) => Err(e),
+    };
+    match recorded {
+        Ok(()) => {
+            return run_simple(&mut *client, "commit", &mut result, &mut *err);
+        },
+        Err(e) => {
+            // Best-effort rollback; the original error is the
+            // one reported.
+            let mut rb_result = pg::empty_result();
+            let mut rb_err = pg::empty_error();
+            let _ = run_simple(
+                &mut *client,
+                "rollback",
+                &mut rb_result,
+                &mut rb_err,
+            );
+            let mut msg = String::from("orm: migration ");
+            msg = msg + version.to_string();
+            msg += " (";
+            msg = msg + migrations.names[idx].clone();
+            msg += ") failed: ";
+            msg = msg + e;
+            return Err(msg);
+        },
+    }
+}
+
+// Apply every pending migration in ascending order, each
+// in its own transaction. Returns how many were applied by
+// this call (0 when already up to date).
+pub fn migrate_up(
+    client: &mut pg::Client,
+    migrations: &Migrations,
+    err: &mut pg::PgError,
+) -> Result<i32, String> {
+    let applied = fetch_applied_versions(&mut *client, &mut *err)?;
+    let plan = plan_up(&*migrations, &applied)?;
+    let mut i = 0;
+    while i < plan.len() {
+        run_migration_step(&mut *client, &*migrations, plan[i], true, &mut *err)?;
+        i += 1;
+    }
+    return Ok(plan.len());
+}
+
+// Roll back applied migrations with version greater than
+// `target_version`, newest first, each in its own
+// transaction. Returns how many were rolled back.
+pub fn migrate_down(
+    client: &mut pg::Client,
+    migrations: &Migrations,
+    target_version: i64,
+    err: &mut pg::PgError,
+) -> Result<i32, String> {
+    let applied = fetch_applied_versions(&mut *client, &mut *err)?;
+    let plan = plan_down(&*migrations, &applied, target_version)?;
+    let mut i = 0;
+    while i < plan.len() {
+        run_migration_step(&mut *client, &*migrations, plan[i], false, &mut *err)?;
+        i += 1;
+    }
+    return Ok(plan.len());
+}
+
+// ---------- tests ----------
+// Exact-SQL generation tests plus planner/validation
+// tests. No server is needed; the executor paths are
+// covered over TCP by tests/mock_pg.py (see README.md).
+
+fn must_sql(r: Result<String, String>) -> String {
+    match r {
+        Ok(sql) => sql,
+        Err(e) => panic!("unexpected orm error: {}", e),
+    }
+}
+
+fn must_ok(r: Result<(), String>) {
+    match r {
+        Ok(()) => {},
+        Err(e) => panic!("unexpected orm error: {}", e),
+    }
+}
+
+fn is_err(r: Result<(), String>) -> bool {
+    match r {
+        Ok(()) => false,
+        Err(_) => true,
+    }
+}
+
+fn sql_is_err(r: Result<String, String>) -> bool {
+    match r {
+        Ok(_) => false,
+        Err(_) => true,
+    }
+}
+
+fn users_table() -> Table {
+    let mut table = new_table("users");
+    must_ok(table_add_column(
+        &mut table,
+        "id",
+        "bigint generated always as identity",
+    ));
+    must_ok(table_set_pk(&mut table, "id"));
+    must_ok(table_add_column(&mut table, "name", "text"));
+    must_ok(table_column_not_null(&mut table, "name"));
+    must_ok(table_add_column(&mut table, "age", "bigint"));
+    must_ok(table_add_column(&mut table, "active", "boolean"));
+    must_ok(table_column_not_null(&mut table, "active"));
+    must_ok(table_column_default(&mut table, "active", "true"));
+    return table;
+}
+
+#[test]
+fn ident_validation() {
+    assert!(valid_ident("users"));
+    assert!(valid_ident("_users2"));
+    assert!(valid_ident("User_Name9"));
+    assert!(!valid_ident(""));
+    assert!(!valid_ident("2users"));
+    assert!(!valid_ident("user name"));
+    assert!(!valid_ident("users; drop table users"));
+    assert!(!valid_ident("users\""));
+    assert!(!valid_ident("usérs"));
+    assert_eq!(quote_ident("users"), "\"users\"");
+}
+
+#[test]
+fn ddl_fragment_validation() {
+    assert!(valid_ddl_fragment("bigint generated always as identity"));
+    assert!(valid_ddl_fragment("varchar(255)"));
+    assert!(valid_ddl_fragment("timestamp with time zone"));
+    assert!(valid_ddl_fragment("now()"));
+    assert!(!valid_ddl_fragment("text; drop table users"));
+    assert!(!valid_ddl_fragment("text default 'x'"));
+    assert!(!valid_ddl_fragment(""));
+}
+
+#[test]
+fn create_and_drop_table_sql() {
+    let table = users_table();
+    assert_eq!(
+        must_sql(create_table_sql(&table)),
+        "create table if not exists \"users\" (\"id\" bigint generated always as identity primary key, \"name\" text not null, \"age\" bigint, \"active\" boolean not null default true)",
+    );
+    assert_eq!(
+        must_sql(drop_table_sql(&table)),
+        "drop table if exists \"users\"",
+    );
+}
+
+#[test]
+fn table_mapping_errors() {
+    let mut table = new_table("users");
+    must_ok(table_add_column(&mut table, "id", "bigint"));
+    assert!(is_err(table_add_column(&mut table, "id", "bigint")));
+    assert!(is_err(table_add_column(&mut table, "bad name", "text")));
+    assert!(is_err(table_add_column(&mut table, "x", "text; drop")));
+    assert!(is_err(table_set_pk(&mut table, "missing")));
+    assert!(is_err(table_column_not_null(&mut table, "missing")));
+    let empty = new_table("empty");
+    assert!(sql_is_err(create_table_sql(&empty)));
+    let bad = new_table("bad;name");
+    assert!(sql_is_err(drop_table_sql(&bad)));
+}
+
+#[test]
+fn select_star_sql() {
+    let query = select_from("users");
+    assert_eq!(must_sql(select_sql(&query)), "select * from \"users\"");
+    assert_eq!(pg::params_len(&query.params), 0);
+}
+
+#[test]
+fn select_full_sql() {
+    let mut query = select_from("users");
+    must_ok(select_column(&mut query, "id"));
+    must_ok(select_column(&mut query, "name"));
+    must_ok(select_where_int(&mut query, "age", ">=", 18i64));
+    must_ok(select_where_eq_text(&mut query, "name", "alice"));
+    must_ok(select_where_not_null(&mut query, "age"));
+    must_ok(select_order_by(&mut query, "id", true));
+    must_ok(select_limit(&mut query, 10i64));
+    must_ok(select_offset(&mut query, 20i64));
+    assert_eq!(
+        must_sql(select_sql(&query)),
+        "select \"id\", \"name\" from \"users\" where \"age\" >= $1 and \"name\" = $2 and \"age\" is not null order by \"id\" desc limit $3 offset $4",
+    );
+    // Values are bound parameters, never in the SQL text.
+    assert_eq!(pg::params_len(&query.params), 4);
+    assert_eq!(query.params.texts[0].clone(), "18");
+    assert_eq!(query.params.texts[1].clone(), "alice");
+    assert_eq!(query.params.texts[2].clone(), "10");
+    assert_eq!(query.params.texts[3].clone(), "20");
+    assert_eq!(query.params.type_oids[0], 20);
+    assert_eq!(query.params.type_oids[1], 25);
+}
+
+#[test]
+fn select_count_sql() {
+    let mut query = select_count_from("users");
+    must_ok(select_where_bool(&mut query, "active", "=", true));
+    assert_eq!(
+        must_sql(select_sql(&query)),
+        "select count(*) from \"users\" where \"active\" = $1",
+    );
+    assert_eq!(query.params.texts[0].clone(), "true");
+    assert_eq!(query.params.type_oids[0], 16);
+}
+
+#[test]
+fn select_where_in_sql() {
+    let mut query = select_from("users");
+    let mut ids: Vec<i64> = Vec::new();
+    ids.push(1i64);
+    ids.push(2i64);
+    ids.push(3i64);
+    must_ok(select_where_in_int(&mut query, "id", &ids));
+    let mut names: Vec<String> = Vec::new();
+    names.push(String::from("alice"));
+    names.push(String::from("bob"));
+    must_ok(select_where_in_text(&mut query, "name", &names));
+    assert_eq!(
+        must_sql(select_sql(&query)),
+        "select * from \"users\" where \"id\" in ($1, $2, $3) and \"name\" in ($4, $5)",
+    );
+    let empty: Vec<i64> = Vec::new();
+    assert!(is_err(select_where_in_int(&mut query, "id", &empty)));
+}
+
+#[test]
+fn select_operator_whitelist() {
+    let mut query = select_from("users");
+    must_ok(select_where_text(&mut query, "name", "ILIKE", "a%"));
+    must_ok(select_where_int(&mut query, "age", "!=", 5i64));
+    assert_eq!(
+        must_sql(select_sql(&query)),
+        "select * from \"users\" where \"name\" ilike $1 and \"age\" <> $2",
+    );
+    assert!(is_err(select_where_int(&mut query, "age", "= 1 or 1 =", 5i64)));
+    assert!(is_err(select_where_eq_int(&mut query, "age; drop", 5i64)));
+    assert!(is_err(select_limit(&mut query, -1i64)));
+    must_ok(select_limit(&mut query, 5i64));
+    assert!(is_err(select_limit(&mut query, 6i64)));
+}
+
+#[test]
+fn injection_value_stays_a_parameter() {
+    let mut query = select_from("users");
+    must_ok(select_where_eq_text(
+        &mut query,
+        "name",
+        "x'; drop table users; --",
+    ));
+    let sql = must_sql(select_sql(&query));
+    assert_eq!(sql, "select * from \"users\" where \"name\" = $1");
+    assert!(!sql.contains("drop"));
+    assert_eq!(query.params.texts[0].clone(), "x'; drop table users; --");
+}
+
+#[test]
+fn insert_sql_exact() {
+    let mut insert = insert_into("users");
+    must_ok(insert_text(&mut insert, "name", "alice"));
+    must_ok(insert_int(&mut insert, "age", 30i64));
+    must_ok(insert_bool(&mut insert, "active", true));
+    must_ok(insert_null(&mut insert, "nickname"));
+    must_ok(insert_returning(&mut insert, "id"));
+    assert_eq!(
+        must_sql(insert_sql(&insert)),
+        "insert into \"users\" (\"name\", \"age\", \"active\", \"nickname\") values ($1, $2, $3, $4) returning \"id\"",
+    );
+    assert_eq!(pg::params_len(&insert.params), 4);
+    assert_eq!(insert.params.nulls[3], 1);
+}
+
+#[test]
+fn insert_errors() {
+    let mut insert = insert_into("users");
+    assert!(sql_is_err(insert_sql(&insert)));
+    must_ok(insert_text(&mut insert, "name", "alice"));
+    assert!(is_err(insert_text(&mut insert, "name", "bob")));
+    assert!(is_err(insert_returning(&mut insert, "id; drop")));
+    let bad = insert_into("users; drop table users");
+    let mut bad_insert = bad;
+    must_ok(insert_text(&mut bad_insert, "name", "alice"));
+    assert!(sql_is_err(insert_sql(&bad_insert)));
+}
+
+#[test]
+fn update_sql_exact() {
+    let mut update = update_table("users");
+    must_ok(update_set_text(&mut update, "name", "alice2"));
+    must_ok(update_set_int(&mut update, "age", 31i64));
+    must_ok(update_where_eq_int(&mut update, "id", 7i64));
+    assert_eq!(
+        must_sql(update_sql(&update)),
+        "update \"users\" set \"name\" = $1, \"age\" = $2 where \"id\" = $3",
+    );
+    assert_eq!(update.params.texts[2].clone(), "7");
+}
+
+#[test]
+fn update_where_before_set_numbering() {
+    // Placeholder numbering follows push order, so adding
+    // the where clause first is still correct SQL.
+    let mut update = update_table("users");
+    must_ok(update_where_eq_int(&mut update, "id", 7i64));
+    must_ok(update_set_text(&mut update, "name", "alice2"));
+    assert_eq!(
+        must_sql(update_sql(&update)),
+        "update \"users\" set \"name\" = $2 where \"id\" = $1",
+    );
+}
+
+#[test]
+fn update_guards() {
+    let mut update = update_table("users");
+    assert!(sql_is_err(update_sql(&update)));
+    must_ok(update_set_text(&mut update, "name", "x"));
+    // No where clause: refused until explicitly allowed.
+    assert!(sql_is_err(update_sql(&update)));
+    update_allow_all(&mut update);
+    assert_eq!(
+        must_sql(update_sql(&update)),
+        "update \"users\" set \"name\" = $1",
+    );
+    assert!(is_err(update_set_text(&mut update, "name", "y")));
+}
+
+#[test]
+fn delete_sql_exact_and_guards() {
+    let mut delete = delete_from("users");
+    assert!(sql_is_err(delete_sql(&delete)));
+    must_ok(delete_where_int(&mut delete, "age", "<", 18i64));
+    must_ok(delete_where_null(&mut delete, "name"));
+    assert_eq!(
+        must_sql(delete_sql(&delete)),
+        "delete from \"users\" where \"age\" < $1 and \"name\" is null",
+    );
+    let mut all = delete_from("users");
+    delete_allow_all(&mut all);
+    assert_eq!(must_sql(delete_sql(&all)), "delete from \"users\"");
+}
+
+
+#[test]
+fn float_and_bool_params() {
+    let mut insert = insert_into("metrics");
+    must_ok(insert_float(&mut insert, "score", 1.5));
+    assert_eq!(
+        must_sql(insert_sql(&insert)),
+        "insert into \"metrics\" (\"score\") values ($1)",
+    );
+    assert_eq!(insert.params.type_oids[0], 701);
+    let mut query = select_from("metrics");
+    must_ok(select_where_float(&mut query, "score", ">", 0.5));
+    assert_eq!(
+        must_sql(select_sql(&query)),
+        "select * from \"metrics\" where \"score\" > $1",
+    );
+    let mut update = update_table("metrics");
+    must_ok(update_set_float(&mut update, "score", 2.5));
+    must_ok(update_where_bool(&mut update, "active", "=", false));
+    assert_eq!(
+        must_sql(update_sql(&update)),
+        "update \"metrics\" set \"score\" = $1 where \"active\" = $2",
+    );
+    let mut delete = delete_from("metrics");
+    must_ok(delete_where_float(&mut delete, "score", "<", 0.5));
+    assert_eq!(
+        must_sql(delete_sql(&delete)),
+        "delete from \"metrics\" where \"score\" < $1",
+    );
+}
+
+#[test]
+fn migration_sql_exact() {
+    assert_eq!(
+        ensure_version_table_sql(),
+        "create table if not exists \"ferra_migrations\" (\"version\" bigint primary key, \"name\" text not null, \"applied_at\" timestamptz not null default now())",
+    );
+    assert_eq!(
+        applied_versions_sql(),
+        "select \"version\" from \"ferra_migrations\" order by \"version\" asc",
+    );
+    assert_eq!(
+        record_migration_sql(),
+        "insert into \"ferra_migrations\" (\"version\", \"name\") values ($1, $2)",
+    );
+    assert_eq!(
+        delete_migration_sql(),
+        "delete from \"ferra_migrations\" where \"version\" = $1",
+    );
+}
+
+fn sample_migrations() -> Migrations {
+    let mut migrations = new_migrations();
+    must_ok(add_migration(
+        &mut migrations,
+        1i64,
+        "create_users",
+        "create table users (id bigint)",
+        "drop table users",
+    ));
+    must_ok(add_migration(
+        &mut migrations,
+        2i64,
+        "add_age",
+        "alter table users add column age bigint",
+        "alter table users drop column age",
+    ));
+    must_ok(add_migration(
+        &mut migrations,
+        5i64,
+        "add_index",
+        "create index users_name_idx on users (name)",
+        "drop index users_name_idx",
+    ));
+    return migrations;
+}
+
+fn versions(list: &Vec<i64>) -> String {
+    let mut out = String::from("");
+    let mut i = 0;
+    while i < list.len() {
+        if i > 0 {
+            out += ",";
+        }
+        out = out + list[i].to_string();
+        i += 1;
+    }
+    return out;
+}
+
+
+fn must_plan(r: Result<Vec<i64>, String>) -> String {
+    match r {
+        Ok(plan) => return versions(&plan),
+        Err(e) => panic!("plan failed: {}", e),
+    }
+}
+
+#[test]
+fn migration_plan_up() {
+    let migrations = sample_migrations();
+    let none: Vec<i64> = Vec::new();
+    assert_eq!(must_plan(plan_up(&migrations, &none)), "1,2,5");
+    let mut applied: Vec<i64> = Vec::new();
+    applied.push(2i64);
+    applied.push(1i64);
+    assert_eq!(must_plan(plan_up(&migrations, &applied)), "5");
+    let mut all: Vec<i64> = Vec::new();
+    all.push(1i64);
+    all.push(2i64);
+    all.push(5i64);
+    assert_eq!(must_plan(plan_up(&migrations, &all)), "");
+}
+
+#[test]
+fn migration_plan_down() {
+    let migrations = sample_migrations();
+    let mut applied: Vec<i64> = Vec::new();
+    applied.push(1i64);
+    applied.push(2i64);
+    applied.push(5i64);
+    assert_eq!(must_plan(plan_down(&migrations, &applied, 0i64)), "5,2,1");
+    assert_eq!(must_plan(plan_down(&migrations, &applied, 2i64)), "5");
+    assert_eq!(must_plan(plan_down(&migrations, &applied, 5i64)), "");
+    // Unknown target and unknown applied versions are errors.
+    match plan_down(&migrations, &applied, 3i64) {
+        Ok(_) => panic!("plan_down accepted unknown target"),
+        Err(_) => {},
+    }
+    let mut foreign: Vec<i64> = Vec::new();
+    foreign.push(99i64);
+    match plan_up(&migrations, &foreign) {
+        Ok(_) => panic!("plan_up accepted unknown applied version"),
+        Err(_) => {},
+    }
+}
+
+#[test]
+fn migration_set_validation() {
+    let mut migrations = new_migrations();
+    assert!(is_err(add_migration(&mut migrations, 0i64, "x", "up", "down")));
+    assert!(is_err(add_migration(&mut migrations, 1i64, "", "up", "down")));
+    assert!(is_err(add_migration(&mut migrations, 1i64, "x", "", "down")));
+    must_ok(add_migration(&mut migrations, 2i64, "x", "up", "down"));
+    assert!(is_err(add_migration(&mut migrations, 2i64, "y", "up", "down")));
+    assert!(is_err(add_migration(&mut migrations, 1i64, "y", "up", "down")));
+    assert_eq!(migration_count(&migrations), 1);
+}
+
+#[test]
+fn row_mapping_by_name() {
+    // Build a result set through the pg backend parsers:
+    // columns name(text), id(int8), age(int8 null).
+    let mut result = pg::empty_result();
+    let mut err = pg::empty_error();
+    let description = fixture_row_description();
+    match pg::parse_row_description(&description, &mut result) {
+        Ok(()) => {},
+        Err(e) => panic!("row description parse failed: {}", e),
+    }
+    let row = fixture_data_row();
+    match pg::parse_data_row(&row, &mut result) {
+        Ok(()) => {},
+        Err(e) => panic!("data row parse failed: {}", e),
+    }
+    match row_text(&result, 0, "name") {
+        Ok(name) => assert_eq!(name, "alice"),
+        Err(e) => panic!("row_text failed: {}", e),
+    }
+    match row_int(&result, 0, "id") {
+        Ok(id) => assert_eq!(id, 7i64),
+        Err(e) => panic!("row_int failed: {}", e),
+    }
+    match row_is_null(&result, 0, "age") {
+        Ok(is_null) => assert!(is_null),
+        Err(e) => panic!("row_is_null failed: {}", e),
+    }
+    match row_int_or(&result, 0, "age", -1i64) {
+        Ok(age) => assert_eq!(age, -1i64),
+        Err(e) => panic!("row_int_or failed: {}", e),
+    }
+    // NULL text and unknown columns are errors, not "".
+    match row_text(&result, 0, "age") {
+        Ok(_) => panic!("row_text accepted NULL"),
+        Err(_) => {},
+    }
+    match row_int(&result, 0, "missing") {
+        Ok(_) => panic!("row_int accepted unknown column"),
+        Err(_) => {},
+    }
+    let _ = err;
+}
+
+fn fixture_row_description() -> Vec<u8> {
+    // name text(25), id int8(20), age int8(20)
+    let mut body: Vec<u8> = Vec::new();
+    push_be16(&mut body, 3);
+    push_field(&mut body, "name", 25);
+    push_field(&mut body, "id", 20);
+    push_field(&mut body, "age", 20);
+    return body;
+}
+
+fn fixture_data_row() -> Vec<u8> {
+    // "alice", "7", NULL
+    let mut body: Vec<u8> = Vec::new();
+    push_be16(&mut body, 3);
+    push_be32(&mut body, 5);
+    push_ascii(&mut body, "alice");
+    push_be32(&mut body, 1);
+    push_ascii(&mut body, "7");
+    push_be32(&mut body, -1);
+    return body;
+}
+
+fn push_field(body: &mut Vec<u8>, name: &str, oid: i32) {
+    push_ascii(&mut *body, name);
+    body.push(0);
+    push_be32(&mut *body, 16384);
+    push_be16(&mut *body, 1);
+    push_be32(&mut *body, oid);
+    push_be16(&mut *body, -1);
+    push_be32(&mut *body, -1);
+    push_be16(&mut *body, 0);
+}
+
+fn push_ascii(body: &mut Vec<u8>, text: &str) {
+    let mut i = 0;
+    while i < text.len() {
+        body.push(text[i] as u8);
+        i += 1;
+    }
+}
+
+fn push_be16(body: &mut Vec<u8>, value: i32) {
+    body.push(((value >> 8) & 255) as u8);
+    body.push((value & 255) as u8);
+}
+
+fn push_be32(body: &mut Vec<u8>, value: i32) {
+    body.push(((value >> 24) & 255) as u8);
+    body.push(((value >> 16) & 255) as u8);
+    body.push(((value >> 8) & 255) as u8);
+    body.push((value & 255) as u8);
+}
